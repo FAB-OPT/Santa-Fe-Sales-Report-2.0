@@ -7261,6 +7261,8 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
               <div class="login-app-ver">ระบบส่งยอดขาย</div>
             </div>
           </div>
+          <!-- ปุ่มเข้าด้วย Face ID / รหัสเครื่อง: โผล่เมื่อเครื่องนี้เคยเปิดใช้ (ใช้ร่วมกับ FAB Hub) -->
+          <div id="quickLogin" hidden></div>
           <!-- Tab switcher -->
           <div class="login-tabs">
             <button class="login-tab active" id="tabBranch" onclick="switchLoginTab('branch')">สาขา</button>
@@ -7291,7 +7293,7 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
               </div>
             </div>
           </div>
-          <div class="login-footer">© 2026 Santa Fe · Sales Report v2.3.0</div>
+          <div class="login-footer">© 2026 Santa Fe · Sales Report v2.4.0</div>
         </div>
       </div>
     </div>
@@ -8883,6 +8885,229 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
       // ตั้ง body.is-touch ตั้งแต่ load (ก่อน login) เพื่อให้ login screen / banner เลย์เอาต์ถูก
       document.body.classList.toggle("is-touch", _detectTouch());
 
+      /* ══ FAB quick login: Face ID / fingerprint / device passcode (WebAuthn) ══
+         The same block lives in fab-operations-hub/index.html and
+         Santa-Fe-Sales-Report-2.0/index.html. Keep both copies identical.
+         Both apps are on fab-opt.github.io, so one setup works in both.
+         No server: the device unlock only releases the code saved on this device.
+         When the browser supports the WebAuthn PRF extension the code is stored
+         AES-GCM encrypted with a key only the authenticator can give back;
+         otherwise it is stored as is (fab_session already holds it for 8 hours). */
+      var FabQuick = (function () {
+        var KEY = 'fab_quick_login', SKIP = 'fab_quick_login_skip', SKIP_MS = 30 * 86400000;
+        var SALT = 'fab-quick-login-v1';
+        function b64u(buf) {
+          var b = new Uint8Array(buf), s = '';
+          for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+          return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
+        function unb64u(s) {
+          s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+          while (s.length % 4) s += '=';
+          var bin = atob(s), out = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+          return out;
+        }
+        function rand(n) { return crypto.getRandomValues(new Uint8Array(n)); }
+        function inLineApp() { return /\bLine\//i.test(navigator.userAgent || ''); }
+        function method() {
+          var ua = navigator.userAgent || '';
+          if (/iPhone|iPad|iPod/i.test(ua)) return 'Face ID';
+          if (/Macintosh/i.test(ua)) return 'Touch ID';
+          if (/Windows/i.test(ua)) return 'Windows Hello';
+          return 'สแกนนิ้ว / รหัสเครื่อง';
+        }
+        function load() {
+          try {
+            var r = JSON.parse(localStorage.getItem(KEY) || 'null');
+            return r && r.v === 1 && r.credId && (r.role === 'tm' || r.role === 'branch') ? r : null;
+          } catch (e) { return null; }
+        }
+        function forget() { try { localStorage.removeItem(KEY); } catch (e) {} }
+        function skip() { try { localStorage.setItem(SKIP, String(Date.now())); } catch (e) {} }
+        function supported() {
+          if (inLineApp() || !window.PublicKeyCredential || !navigator.credentials || !window.crypto || !crypto.subtle
+              || typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return Promise.resolve(false);
+          return PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(function () { return false; });
+        }
+        /* Ask to set up only after a code login, never twice in 30 days after "ไม่ตอนนี้". */
+        function shouldOffer() {
+          if (load()) return Promise.resolve(false);
+          var t = 0; try { t = Number(localStorage.getItem(SKIP)) || 0; } catch (e) {}
+          if (Date.now() - t < SKIP_MS) return Promise.resolve(false);
+          return supported();
+        }
+        function prfOut(cred) {
+          try { var x = cred.getClientExtensionResults(); return (x && x.prf && x.prf.results && x.prf.results.first) || null; }
+          catch (e) { return null; }
+        }
+        function aesKey(secret) {
+          return crypto.subtle.digest('SHA-256', secret).then(function (h) {
+            return crypto.subtle.importKey('raw', h, 'AES-GCM', false, ['encrypt', 'decrypt']);
+          });
+        }
+        function assert(credId) {
+          return navigator.credentials.get({ publicKey: {
+            challenge: rand(32), timeout: 60000, userVerification: 'required',
+            allowCredentials: [{ type: 'public-key', id: unb64u(credId) }],
+            extensions: { prf: { eval: { first: new TextEncoder().encode(SALT) } } } } });
+        }
+        /* Must start inside a click (Safari wants a user gesture for create). */
+        function register(role, code, label) {
+          var rec = { v: 1, role: role, label: String(label || ''), at: new Date().toISOString() };
+          return navigator.credentials.create({ publicKey: {
+            challenge: rand(32), timeout: 60000, attestation: 'none',
+            rp: { name: 'FAB Operations' },
+            user: { id: rand(16), name: rec.label || 'FAB', displayName: rec.label || 'FAB' },
+            pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+            authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' },
+            extensions: { prf: { eval: { first: new TextEncoder().encode(SALT) } } } } })
+          .then(function (cred) {
+            rec.credId = b64u(cred.rawId);
+            var out = prfOut(cred), ext = {};
+            try { ext = cred.getClientExtensionResults() || {}; } catch (e) {}
+            /* Some browsers only say PRF is on at create time: one more unlock gives the key. */
+            if (!out && ext.prf && ext.prf.enabled)
+              return assert(rec.credId).then(prfOut, function () { return null; });
+            return out;
+          })
+          .then(function (out) {
+            if (!out) { rec.mode = 'plain'; rec.code = String(code); return; }
+            var iv = rand(12);
+            return aesKey(out).then(function (k) {
+              return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, new TextEncoder().encode(String(code)));
+            }).then(function (ct) { rec.mode = 'prf'; rec.iv = b64u(iv); rec.ct = b64u(ct); });
+          })
+          .then(function () {
+            localStorage.setItem(KEY, JSON.stringify(rec));
+            try { localStorage.removeItem(SKIP); } catch (e) {}
+            return rec;
+          });
+        }
+        /* → {role:'tm'|'branch', code, label} after the device unlock. */
+        function unlock() {
+          var rec = load();
+          if (!rec) return Promise.reject(new Error('no saved login'));
+          return assert(rec.credId).then(function (a) {
+            if (rec.mode !== 'prf') return { role: rec.role, code: rec.code, label: rec.label };
+            var out = prfOut(a);
+            if (!out) throw new Error('prf missing');
+            return aesKey(out).then(function (k) {
+              return crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64u(rec.iv) }, k, unb64u(rec.ct));
+            }).then(function (pt) { return { role: rec.role, code: new TextDecoder().decode(pt), label: rec.label }; });
+          });
+        }
+
+        /* ── UI ── */
+        function css(accent) {
+          if (document.getElementById('fq-css')) return;
+          var s = document.createElement('style');
+          s.id = 'fq-css';
+          s.textContent =
+            '.fq-wrap{margin:4px 0 18px;text-align:center}' +
+            '.fq-btn{width:100%;display:flex;flex-direction:column;align-items:center;gap:2px;border:0;cursor:pointer;' +
+              'padding:13px 16px;border-radius:14px;color:#fff;font:inherit;background:' + accent + ';' +
+              'box-shadow:0 6px 18px rgba(255,122,26,.28)}' +
+            '.fq-btn b{font-size:16px;font-weight:700}.fq-btn span{font-size:12px;opacity:.92}' +
+            '.fq-btn:disabled{opacity:.6;cursor:default}' +
+            '.fq-forget{margin-top:8px;background:none;border:0;padding:6px;font:inherit;font-size:12px;color:#8a8a8a;' +
+              'text-decoration:underline;cursor:pointer}' +
+            '.fq-or{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:12px;color:#9a9a9a}' +
+            '.fq-or:before,.fq-or:after{content:"";flex:1;height:1px;background:#ececec}' +
+            '.fq-dlg{position:fixed;inset:0;z-index:99999;display:flex;align-items:flex-end;justify-content:center;' +
+              'background:rgba(20,16,12,.45);padding:16px}' +
+            '.fq-box{width:100%;max-width:380px;background:#fff;border-radius:18px;padding:22px 20px 16px;color:#2a2a2a;' +
+              'text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.25)}' +
+            '.fq-box h3{margin:0 0 6px;font-size:18px}.fq-box p{margin:0 0 16px;font-size:14px;color:#6a6a6a;line-height:1.5}' +
+            '.fq-yes{width:100%;min-height:46px;border:0;border-radius:12px;color:#fff;font:inherit;font-size:15px;font-weight:700;' +
+              'cursor:pointer;background:' + accent + '}' +
+            '.fq-no{width:100%;min-height:44px;margin-top:6px;border:0;background:none;font:inherit;font-size:14px;color:#7a7a7a;cursor:pointer}' +
+            '@media(min-width:600px){.fq-dlg{align-items:center}}';
+          document.head.appendChild(s);
+        }
+        /* Shows the quick button in `el` when this device has a saved login.
+           opts: {accent, onCode(rec) (the app logs in with rec.code), onError(msg)} */
+        function mount(el, opts) {
+          if (!el) return Promise.resolve(false);
+          el.hidden = true; el.innerHTML = '';
+          var rec = load();
+          if (!rec) return Promise.resolve(false);
+          return supported().then(function (ok) {
+            if (!ok) return false;
+            css(opts.accent);
+            var roleTxt = rec.role === 'tm' ? 'Team Management' : 'สาขา';
+            el.className = 'fq-wrap';
+            el.innerHTML = '<button type="button" class="fq-btn"><b></b><span></span></button>' +
+              '<button type="button" class="fq-forget">ไม่ใช่ฉัน · ลบออกจากเครื่องนี้</button>' +
+              '<div class="fq-or">หรือกรอกรหัส</div>';
+            var btn = el.querySelector('.fq-btn');
+            btn.querySelector('b').textContent = 'เข้าด้วย ' + method();
+            btn.querySelector('span').textContent = (rec.label ? rec.label + ' · ' : '') + roleTxt;
+            btn.onclick = function () {
+              btn.disabled = true;
+              unlock().then(function (r) { btn.disabled = false; opts.onCode(r); }, function () {
+                btn.disabled = false;
+                if (opts.onError) opts.onError('ยกเลิก หรือยืนยันตัวตนไม่ผ่าน · กรอกรหัสแทนได้');
+              });
+            };
+            el.querySelector('.fq-forget').onclick = function () { forget(); el.hidden = true; el.innerHTML = ''; };
+            el.hidden = false;
+            return true;
+          });
+        }
+        /* After a code login: ask once, set up on "เปิดใช้". Always resolves, then the app goes on. */
+        function offer(opts) {
+          return shouldOffer().then(function (ok) {
+            if (!ok) return false;
+            css(opts.accent);
+            return new Promise(function (done) {
+              var d = document.createElement('div');
+              d.className = 'fq-dlg';
+              d.innerHTML = '<div class="fq-box" role="dialog" aria-modal="true"><h3></h3>' +
+                '<p>ครั้งหน้าไม่ต้องพิมพ์รหัส ปลดล็อกด้วยเครื่องนี้แทน (ใช้ได้ทั้งฮับและระบบยอดขาย)</p>' +
+                '<button type="button" class="fq-yes"></button><button type="button" class="fq-no">ไม่ตอนนี้</button></div>';
+              d.querySelector('h3').textContent = 'เข้าด้วย ' + method() + ' ครั้งหน้า?';
+              d.querySelector('.fq-yes').textContent = 'เปิดใช้ ' + method();
+              var close = function (v) { if (d.parentNode) d.parentNode.removeChild(d); done(v); };
+              d.querySelector('.fq-yes').onclick = function () {
+                this.disabled = true;
+                register(opts.role, opts.code, opts.label).then(function () { close(true); }, function () { close(false); });
+              };
+              d.querySelector('.fq-no').onclick = function () { skip(); close(false); };
+              document.body.appendChild(d);
+            });
+          }, function () { return false; });
+        }
+        return { load: load, forget: forget, supported: supported, shouldOffer: shouldOffer,
+          register: register, unlock: unlock, mount: mount, offer: offer, method: method };
+      })();
+
+      /* ปุ่มเข้าด่วนบนหน้า login ของแอปนี้ (ซ่อนเองถ้าเครื่องนี้ยังไม่เคยเปิดใช้) */
+      var _qlHow = '';   // 'quick' ระหว่างเข้าด้วย Face ID
+      function _qlMount() {
+        try {
+          FabQuick.mount(document.getElementById('quickLogin'), {
+            accent: 'var(--brand)',
+            onCode: function (r) {
+              _qlHow = 'quick';
+              switchLoginTab(r.role === 'tm' ? 'admin' : 'branch');
+              doLogin(r.code);
+            },
+            onError: function (msg) { showAlert('🔒', 'เข้าด่วนไม่สำเร็จ', msg); }
+          });
+        } catch (e) {}
+      }
+      /* ล็อกอินสำเร็จ: เข้าด่วน → เข้าแอปเลย · พิมพ์รหัส → ทักทาย แล้วถามเปิดใช้ Face ID ครั้งเดียว */
+      function _qlWelcome(code, msg) {
+        if (_qlHow === 'quick') { _qlHow = ''; enterApp(); return; }
+        const role = _loginMode === 'admin' ? 'tm' : 'branch';
+        showAlert('👋', 'ยินดีต้อนรับ!', msg, function () {
+          try {
+            FabQuick.offer({ role: role, code: code, label: msg, accent: 'var(--brand)' }).then(enterApp, enterApp);
+          } catch (e) { enterApp(); }
+        });
+      }
+
       /* ════════════════════════════════════════════
          INIT  —  SSO bootstrap (อ่าน session จาก Hub)
       ════════════════════════════════════════════ */
@@ -8920,6 +9145,7 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
 
         // 3) ไม่งั้น → แสดงหน้า login ของแอปเอง
         showScreen('sLogin');
+        _qlMount();
         // โฟกัสช่องแรกของ branch tab (default active อยู่แล้วใน markup)
         // *ไม่เรียก switchLoginTab() ที่นี่* เพราะ let _loginMode ยังอยู่ TDZ ก่อนหน้านี้
         const _lc0 = document.getElementById('lc0');
@@ -9069,8 +9295,8 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
         return null;
       }
 
-      function doLogin() {
-        const code = _loginMode === 'admin' ? getAdminCode() : getLoginCode();
+      function doLogin(codeArg) {
+        const code = (typeof codeArg === 'string' && codeArg) ? codeArg : (_loginMode === 'admin' ? getAdminCode() : getLoginCode());
         // 1) ลองจาก _USERS_DB cache ก่อน (sync · ไว)
         if (_USERS_DB && _USERS_DB.length) {
           const u = _USERS_DB.find(x => x.code === code && x.active !== false);
@@ -9273,6 +9499,8 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
 
       // ล้างช่อง OTP ทั้ง branch + admin (เรียกเมื่อรหัสผิด)
       function _clearLoginOtp() {
+        // รหัสที่จำไว้ (เข้าด่วน) ใช้ไม่ได้แล้ว → ลบออกจากเครื่อง ให้กรอกรหัสใหม่
+        if (_qlHow === 'quick') { _qlHow = ''; try { FabQuick.forget(); _qlMount(); } catch (e) {} }
         try {
           for (let i = 0; i < 4; i++) {
             _branchOtp[i] = "";
@@ -9308,7 +9536,7 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
         } else {
           msg = u.name || u.nick || u.code;
         }
-        showAlert('👋', 'ยินดีต้อนรับ!', msg, enterApp);
+        _qlWelcome(u.code, msg);
       }
 
       function _doLoginFallback(code) {
@@ -9319,7 +9547,7 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
             localStorage.setItem(LS_CODE, code);
             _logLoginEventDeduped({ code: code, name: su.name || "", role: su.role || "", dm: su.dm || "" });
             const msg = (su.role === "bzm") ? `${su.name} (BZM)` : su.name;
-            showAlert('👋', 'ยินดีต้อนรับ!', msg, enterApp);
+            _qlWelcome(code, msg);
             return;
           }
           _clearLoginOtp();
@@ -9331,7 +9559,7 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
         S = { code: code, branch: _bn, dm: info.dm, role: "branch" };
         localStorage.setItem(LS_CODE, code);
         _logLoginEventDeduped({ code: code, role: "branch", branch_code: code, branch_name: _bn, dm: info.dm });
-        showAlert('👋', 'ยินดีต้อนรับ!', `${code} ${_bn}`, enterApp);
+        _qlWelcome(code, `${code} ${_bn}`);
       }
 
       /* ═══════════════════════════════════════════════════
@@ -9538,6 +9766,7 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
           var lb = document.getElementById("loginBtn"); if (lb) lb.disabled = true;
           showScreen("sLogin");
           if (typeof switchLoginTab === "function") switchLoginTab("branch");
+          _qlMount();
         } catch (e) {
           console.error("[doLogout error]", e);
           location.reload();
