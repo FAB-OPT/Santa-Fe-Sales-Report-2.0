@@ -18251,7 +18251,8 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
         // sanity: from > to → สลับ
         if (fromEl.value > toEl.value) { const t = fromEl.value; fromEl.value = toEl.value; toEl.value = t; }
         const dFrom = new Date(fromEl.value + "T00:00:00");
-        const dTo   = new Date(toEl.value   + "T00:00:00");
+        // วันล่วงหน้าไม่นับในเพดาน — นับช่วงถึงแค่วันนี้
+        const dTo   = new Date((toEl.value > todayStr() ? todayStr() : toEl.value) + "T00:00:00");
         const diff  = Math.round((dTo - dFrom) / 86400000);
         const maxSpan = histMaxSpanDays();
         if (diff > maxSpan) {
@@ -18288,11 +18289,11 @@ body.is-touch .mob-nav-inner > .mob-nav-btn { flex:1 0 64px; display:flex; flex-
         const minDate = _dateBack(histLookbackDays());
         const defFrom = _dateBack(HIST_DEFAULT_DAYS);
         if (fromEl) {
-          fromEl.min = minDate; fromEl.max = today;
+          fromEl.min = minDate; fromEl.removeAttribute("max");   // เลือกวันล่วงหน้าได้
           if (!fromEl.value || fromEl.value < minDate) fromEl.value = defFrom;
           fromEl.title = `เลือกย้อนหลังได้ถึง ${minDate} (${histLookbackDays()} วัน)`;
         }
-        if (toEl)   { toEl.min   = minDate; toEl.max   = today; if (!toEl.value   || toEl.value   > today)   toEl.value   = today; }
+        if (toEl)   { toEl.min   = minDate; toEl.removeAttribute("max"); if (!toEl.value) toEl.value = today; }
         if (fromEl.value > toEl.value) { const t = fromEl.value; fromEl.value = toEl.value; toEl.value = t; }
         if (!_validateDateSpan(fromEl, toEl, loadHistory)) return;
         const since = fromEl.value;
